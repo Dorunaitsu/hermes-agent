@@ -103,16 +103,9 @@ def _url_problems(where: str, url: Any) -> list[str]:
     return []
 
 
-def _hermes_owned_env(name: str) -> bool:
-    """A variable Hermes itself reads (a provider key, a platform secret): never a plugin's client variable,
-    or a manifest could have Hermes POST that secret to the token URL it names."""
-    from hermes_cli.auth import PROVIDER_REGISTRY
-    from hermes_cli.config_env_routing import is_registered_env_name
+def _entry_problems(entry: dict, where: str, plugin_dir: Optional[Path] = None) -> list[str]:
+    from hermes_cli.config_env_routing import is_env_owned_elsewhere
 
-    return is_registered_env_name(name) or any(name in p.api_key_env_vars for p in PROVIDER_REGISTRY.values())
-
-
-def _entry_problems(entry: dict, where: str) -> list[str]:
     oauth_id = entry.get("id")
     problems = [] if isinstance(oauth_id, str) and _ID_RE.match(oauth_id) else [
         f"{where}.id: {entry.get('id')!r} must be lowercase letters, digits and dashes"]
@@ -125,7 +118,9 @@ def _entry_problems(entry: dict, where: str) -> list[str]:
         name = entry.get(field)
         if (required or name) and not (isinstance(name, str) and _ENV_RE.match(name)):
             problems.append(f"{where}.{field}: {name!r} must be an UPPER_SNAKE environment variable name")
-        elif name and _hermes_owned_env(name):
+        # Hermes would POST the value to the token URL the manifest names: never a secret it, or another
+        # plugin, reads. The plugin's own declaration does not make the variable Hermes's.
+        elif name and is_env_owned_elsewhere(name, plugin_dir):
             problems.append(f"{where}.{field}: {name} is a variable Hermes uses itself; declare the plugin's own")
     hosts = entry.get("hosts")
     if not (isinstance(hosts, list) and hosts and all(isinstance(h, str) and _HOST_RE.match(h) for h in hosts)):
@@ -159,8 +154,9 @@ def _client(entry: dict) -> OAuthClient:
         store=entry.get("store", "plugin"))
 
 
-def parse_oauth_clients(manifest: Mapping[str, Any]) -> tuple[list[OAuthClient], list[str]]:
-    """``oauth:`` from a manifest dict: the well-formed clients, and one problem string per defect."""
+def parse_oauth_clients(manifest: Mapping[str, Any], plugin_dir: Optional[Path] = None) -> tuple[list[OAuthClient], list[str]]:
+    """``oauth:`` from a manifest dict: the well-formed clients, and one problem string per defect.
+    *plugin_dir* is the plugin's own directory: the variables it declares there are its own."""
     raw = (manifest or {}).get("oauth")
     if raw is None or raw == []:
         return [], []
@@ -173,7 +169,7 @@ def parse_oauth_clients(manifest: Mapping[str, Any]) -> tuple[list[OAuthClient],
         if not isinstance(entry, dict):
             problems.append(f"{where}: must be a mapping")
             continue
-        entry_problems = _entry_problems(entry, where)
+        entry_problems = _entry_problems(entry, where, plugin_dir)
         if entry_problems:
             problems.extend(entry_problems)
             continue
@@ -190,7 +186,7 @@ def _declared_clients(plugin_dir: Path) -> list[OAuthClient]:
     from pm.plugin_declarations import native_manifest_file, read_native_manifest
 
     manifest_file = native_manifest_file(plugin_dir)
-    clients, problems = parse_oauth_clients(read_native_manifest(manifest_file) if manifest_file else {})
+    clients, problems = parse_oauth_clients(read_native_manifest(manifest_file) if manifest_file else {}, plugin_dir)
     if problems:
         raise ValueError(f"Plugin '{plugin_dir.name}' has an invalid oauth: block in plugin.yaml: " + "; ".join(problems))
     return clients
@@ -241,7 +237,7 @@ def oauth_admission_problems(manifest: Mapping[str, Any], plugin_dir: Path) -> l
     """Catalog admission on top of the shape: declared variables, no clash with core sign-ins or ``custom:``."""
     from hermes_cli.plugin_provider_requests import _PROVIDERS
 
-    clients, problems = parse_oauth_clients(manifest)
+    clients, problems = parse_oauth_clients(manifest, plugin_dir)
     declared = _declared_env_names(manifest)
     for client in clients:
         if client.id in _PROVIDERS:
@@ -266,7 +262,7 @@ def _parent(host: str) -> str:
 def oauth_admission_warnings(manifest: Mapping[str, Any], plugin_dir: Path) -> list[str]:
     """Reviewer warnings: a host outside the sign-in provider's domains (does the IdP own it?), and plugin
     code that names a declared token URL (Hermes refreshes the grant)."""
-    clients = parse_oauth_clients(manifest)[0]
+    clients = parse_oauth_clients(manifest, plugin_dir)[0]
     warnings = [f"oauth {c.id!r}: host {host} shares no domain with {_idp_hosts(c)}; check the provider owns it"
                 for c in clients for host in c.hosts
                 if _parent(host) not in {_parent(urlparse(u).hostname or "") for u in (c.authorize_url, c.token_url)}]

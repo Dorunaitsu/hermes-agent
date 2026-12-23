@@ -622,3 +622,29 @@ def test_sign_in_is_refused_where_nobody_can_answer_the_browser(idp, monkeypatch
     with pytest.raises(SystemExit, match="your own terminal"):
         _auth("add")
     assert idp.token_requests == [] and idp.opened == []
+
+
+def test_an_installed_platform_plugin_signs_in_with_its_own_client_variable(idp, monkeypatch):
+    """#151208: once installed, a ``kind: platform`` plugin's variables are listed as settings (OPTIONAL_ENV_VARS),
+    which made its own client variable read as one Hermes owns."""
+    from hermes_cli import config
+
+    _plugin(oauth=[_entry(idp)])
+    root = _home() / "plugins" / "voice"
+    manifest = {**json.loads((root / "plugin.yaml").read_text(encoding="utf-8")), "kind": "platform"}
+    (root / "plugin.yaml").write_text(json.dumps(manifest), encoding="utf-8")
+    for name in ("VOICE_CLIENT_ID", "VOICE_CLIENT_SECRET"):
+        monkeypatch.setitem(config.OPTIONAL_ENV_VARS, name, {"description": "", "category": "messaging"})
+    assert plugin_oauth.oauth_admission_problems(manifest, root) == []
+    assert [c.id for c in plugin_oauth._declared_clients(root)] == ["google"]
+
+
+def test_another_platform_plugins_variable_is_still_refused(idp):
+    _plugin(oauth=[_entry(idp)])
+    other = _home() / "plugins" / "other"
+    other.mkdir(parents=True)
+    (other / "plugin.yaml").write_text(json.dumps({
+        "name": "other", "kind": "platform", "version": "1.0.0", "description": "x",
+        "requires_env": [{"name": "VOICE_CLIENT_SECRET"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="VOICE_CLIENT_SECRET is a variable Hermes uses itself"):
+        plugin_oauth._declared_clients(_home() / "plugins" / "voice")
